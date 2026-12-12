@@ -131,11 +131,24 @@ class WeChatAccessibilityService : AccessibilityService() {
             root = getWeChatRootWindow() ?: root
         }
 
-        val editNode = pollNode(timeoutMs = 3000L, isCancelled = isCancelled) { r ->
+        val editNode = pollNode(timeoutMs = 1600L, isCancelled = isCancelled) { r ->
             WeChatNodeFinder.findChatEditText(r, screenHeight)
-        } ?: run {
-            val activePkg = rootInActiveWindow?.packageName?.toString()
+        }
+        if (editNode == null) {
             val allRoots = getAllWeChatRoots()
+            val maxChildren = allRoots.maxOfOrNull { it.childCount } ?: 0
+            if (allRoots.isNotEmpty() && maxChildren == 0) {
+                // 微信 8.0.52+ / Android 15-16 屏蔽第三方无障碍节点树，自动切换剪贴板+手势降级发送
+                WeChatGestureFallback.sendTextViaGestureFallback(
+                    service = this,
+                    text = text,
+                    autoClickSend = autoClickSend,
+                    isCancelled = isCancelled
+                ).getOrThrow()
+                return@runCatching
+            }
+
+            val activePkg = rootInActiveWindow?.packageName?.toString()
             val winDump = runCatching { windows }.getOrNull().orEmpty().joinToString(" | ") { w ->
                 val r = runCatching { w.root }.getOrNull()
                 "type=${w.type},pkg=${r?.packageName},ch=${r?.childCount}"
@@ -225,8 +238,9 @@ class WeChatAccessibilityService : AccessibilityService() {
             isImage = isImage
         ).getOrThrow()
 
-        if (!autoClickSend || partner.isEmpty()) {
-            DebugLogStore.log("附件分享", "等待人工选择确认（autoClickSend=$autoClickSend, partner=$partner）")
+        val maxChildren = getAllWeChatRoots().maxOfOrNull { it.childCount } ?: 0
+        if (!autoClickSend || partner.isEmpty() || maxChildren == 0) {
+            DebugLogStore.log("附件分享", "已拉起微信分享页，等待人工点选人选确认（maxCh=$maxChildren, partner=$partner）")
             return@runCatching
         }
 
