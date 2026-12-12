@@ -11,12 +11,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
-data class CandidateContext(
-    val greetingName: String = "",
-    val targetRole: String = "",
-    val highlight: String = ""
-)
-
 class AiPolisherClient {
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
