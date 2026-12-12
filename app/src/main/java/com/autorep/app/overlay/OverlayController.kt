@@ -225,7 +225,7 @@ class OverlayController(
             background = roundedBg("#07C160", cornerDp = 22, strokeColor = "#FFFFFF", strokeWidthDp = 1)
 
             setOnTouchListener { _, event ->
-                val lp = layoutParams ?: return@setOnTouchListener false
+                val lp = this@OverlayController.layoutParams ?: return@setOnTouchListener false
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         downRawX = event.rawX

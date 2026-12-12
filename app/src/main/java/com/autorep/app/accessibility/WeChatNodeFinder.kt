@@ -210,7 +210,7 @@ object WeChatNodeFinder {
     fun setEditTextContent(editNode: AccessibilityNodeInfo, text: String): Boolean {
         editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_VALUE, text)
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
         return editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
     }
