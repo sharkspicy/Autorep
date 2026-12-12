@@ -5,8 +5,8 @@ import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
 
 /**
- * 针对手机微信 8.0.x View ID 高频混淆特性设计的防混淆节点定位器：
- * 绝不依赖写死的混淆资源 ID，统一通过类名、语义文本、ContentDescription 与屏幕区域几何特征定位。
+ * 针对手机微信 8.0.x View ID 高频混淆 & vivo OriginOS 多窗口特性设计的防混淆节点定位器：
+ * 绝不依赖写死的混淆资源 ID，统一通过类名、语义文本、ContentDescription 与屏幕几何区域联合定位。
  */
 object WeChatNodeFinder {
 
@@ -40,7 +40,7 @@ object WeChatNodeFinder {
             val text = node.text?.toString()?.trim().orEmpty()
             if (text in setOf("微信", "通讯录", "发现", "我")) {
                 node.getBoundsInScreen(rect)
-                if (rect.top > screenHeight * 0.85) {
+                if (rect.top > screenHeight * 0.82) {
                     bottomTabHits++
                 }
             }
@@ -54,7 +54,7 @@ object WeChatNodeFinder {
     fun detectChatPartnerName(root: AccessibilityNodeInfo, screenHeight: Int): String? {
         if (!isInChatConversation(root, screenHeight)) return null
 
-        val topLimit = (screenHeight * 0.16).toInt()
+        val topLimit = (screenHeight * 0.18).toInt()
         val rect = Rect()
         val candidates = mutableListOf<Pair<Int, String>>()
 
@@ -64,7 +64,6 @@ object WeChatNodeFinder {
                 if (raw.isNotEmpty() && raw !in IGNORED_TOP_TITLES) {
                     node.getBoundsInScreen(rect)
                     if (rect.top in 1..topLimit && rect.height() > 10 && rect.width() > 20) {
-                        // 过滤状态栏时间格式如 12:08
                         if (!raw.matches(Regex("^\\d{1,2}:\\d{2}$"))) {
                             val cleaned = raw
                                 .replace("正在输入...", "")
@@ -82,7 +81,7 @@ object WeChatNodeFinder {
     }
 
     /**
-     * 查找聊天页底部的文本输入框（限定在屏幕中下部，防止误命中顶部搜索框）。
+     * 查找聊天页底部的文本输入框（限定在屏幕中下部，兼容微信自定义 EditText 子类）。
      */
     fun findChatEditText(root: AccessibilityNodeInfo, screenHeight: Int): AccessibilityNodeInfo? {
         val rect = Rect()
@@ -90,10 +89,13 @@ object WeChatNodeFinder {
         var bestTop = -1
 
         traverse(root) { node ->
-            val isEdit = node.isEditable || node.className?.toString() == "android.widget.EditText"
+            val cls = node.className?.toString().orEmpty()
+            val isEdit = node.isEditable ||
+                cls == "android.widget.EditText" ||
+                cls.contains("EditText", ignoreCase = true)
             if (isEdit && node.isVisibleToUser) {
                 node.getBoundsInScreen(rect)
-                if (rect.bottom > screenHeight * 0.42) {
+                if (rect.bottom > screenHeight * 0.35 && rect.width() > 80) {
                     if (rect.top > bestTop) {
                         bestTop = rect.top
                         bestMatch = node
@@ -127,25 +129,47 @@ object WeChatNodeFinder {
     }
 
     /**
-     * 查找可点击的“发送”按钮（兼容聊天输入框右侧发送按钮及分享确认弹窗右下角发送按钮）。
+     * 查找聊天页右下角的“发送”按钮（严格限定屏幕中下部且偏右侧，防止误点聊天记录里的“发送”二字）。
      */
-    fun findSendButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+    fun findChatSendButton(
+        root: AccessibilityNodeInfo,
+        screenWidth: Int,
+        screenHeight: Int
+    ): AccessibilityNodeInfo? {
+        val rect = Rect()
         val matches = root.findAccessibilityNodeInfosByText("发送").orEmpty()
         for (node in matches) {
             if (!node.isVisibleToUser) continue
             val text = node.text?.toString()?.trim().orEmpty()
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
-            // 兼容 "发送" 或 "发送(1)"
-            if (text == "发送" || text.startsWith("发送(") || desc == "发送") {
-                findClickableAncestor(node)?.let { return it }
+            if (text == "发送" || desc == "发送") {
+                node.getBoundsInScreen(rect)
+                if (rect.top > screenHeight * 0.35 && rect.left > screenWidth * 0.55) {
+                    findClickableAncestor(node)?.let { return it }
+                    if (node.isClickable && node.isEnabled) return node
+                }
             }
         }
         return null
     }
 
     /**
-     * 判断当前是否已进入微信“发送给 / 最近聊天”分享选择界面。
+     * 查找分享确认弹窗上的“发送”按钮（兼容 "发送" 或 "发送(1)"）。
      */
+    fun findDialogSendButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val matches = root.findAccessibilityNodeInfosByText("发送").orEmpty()
+        for (node in matches) {
+            if (!node.isVisibleToUser) continue
+            val text = node.text?.toString()?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            if (text == "发送" || text.startsWith("发送(") || desc == "发送") {
+                findClickableAncestor(node)?.let { return it }
+                if (node.isClickable && node.isEnabled) return node
+            }
+        }
+        return null
+    }
+
     fun isInShareContactPicker(root: AccessibilityNodeInfo): Boolean {
         for (marker in SHARE_PICKER_MARKERS) {
             val list = root.findAccessibilityNodeInfosByText(marker)
@@ -156,19 +180,13 @@ object WeChatNodeFinder {
         return false
     }
 
-    /**
-     * 判断当前是否弹出了分享确认弹窗（包含“取消”和“发送”两个按钮）。
-     */
     fun isShareConfirmDialogVisible(root: AccessibilityNodeInfo): Boolean {
         val hasCancel = root.findAccessibilityNodeInfosByText("取消")
             ?.any { it.isVisibleToUser && it.text?.toString()?.trim() == "取消" } == true
-        val sendBtn = findSendButton(root)
+        val sendBtn = findDialogSendButton(root)
         return hasCancel && sendBtn != null
     }
 
-    /**
-     * 查找分享完成后的“留在微信”按钮（防止跳回第三方 App 中断后续连发）。
-     */
     fun findStayInWeChatButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val list = root.findAccessibilityNodeInfosByText("留在微信").orEmpty()
         for (node in list) {
@@ -179,10 +197,6 @@ object WeChatNodeFinder {
         return null
     }
 
-    /**
-     * 在微信“最近聊天”分享页精准匹配目标候选人昵称/备注并找到其可点击父容器。
-     * 为确保零误发，仅允许精确匹配，绝不盲目点击列表第一项。
-     */
     fun findContactRowInPicker(
         root: AccessibilityNodeInfo,
         partnerName: String,
@@ -198,7 +212,6 @@ object WeChatNodeFinder {
             val nodeText = node.text?.toString()?.trim().orEmpty()
             if (nodeText == targetName) {
                 node.getBoundsInScreen(rect)
-                // 排除顶部标题栏区域，只匹配列表区条目
                 if (rect.top > screenHeight * 0.12) {
                     findClickableAncestor(node)?.let { return it }
                 }
@@ -208,6 +221,7 @@ object WeChatNodeFinder {
     }
 
     fun setEditTextContent(editNode: AccessibilityNodeInfo, text: String): Boolean {
+        editNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)

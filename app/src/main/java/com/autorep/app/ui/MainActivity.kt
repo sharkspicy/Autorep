@@ -1,14 +1,23 @@
 package com.autorep.app.ui
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -32,6 +41,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -71,6 +81,8 @@ import com.autorep.app.AutorepApplication
 import com.autorep.app.accessibility.WeChatAccessibilityService
 import com.autorep.app.data.PackWithSteps
 import com.autorep.app.data.StepType
+import com.autorep.app.engine.DebugLogStore
+import com.autorep.app.engine.SendEngineState
 import com.autorep.app.overlay.OverlayKeepAliveService
 import kotlinx.coroutines.launch
 
@@ -143,8 +155,14 @@ private fun MainAppScaffold(app: AutorepApplication) {
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
+                    icon = { Icon(Icons.Default.Schedule, contentDescription = null) },
+                    label = { Text("计划与诊断") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
                     icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                    label = { Text("AI 与发送设置") }
+                    label = { Text("AI 与设置") }
                 )
             }
         }
@@ -158,6 +176,7 @@ private fun MainAppScaffold(app: AutorepApplication) {
                         showEditor = true
                     }
                 )
+                1 -> AutoPlanAndDiagnosticsScreen(app = app)
                 else -> SettingsScreen(
                     settingsRepository = app.settingsRepository,
                     aiPolisherClient = app.aiPolisherClient
@@ -170,6 +189,8 @@ private fun MainAppScaffold(app: AutorepApplication) {
         PackEditorDialog(
             initialPack = editingPack,
             assetStorage = app.assetStorage,
+            aiPolisherClient = app.aiPolisherClient,
+            settingsRepository = app.settingsRepository,
             onDismiss = { showEditor = false },
             onSave = { packId, title, defaultRole, steps ->
                 scope.launch {
@@ -199,6 +220,13 @@ private fun PacksHomeScreen(
     }
     var ignoringBattery by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
     var pendingDeletePack by remember { mutableStateOf<PackWithSteps?>(null) }
+
+    val notifLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        OverlayKeepAliveService.start(context)
+        app.overlayController.showPreviewPanelFromApp()
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -237,8 +265,17 @@ private fun PacksHomeScreen(
                     requestIgnoreBatteryOptimizations(context)
                 },
                 onStartAndPreviewOverlay = {
-                    OverlayKeepAliveService.start(context)
-                    app.overlayController.showPreviewPanelFromApp()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        OverlayKeepAliveService.start(context)
+                        app.overlayController.showPreviewPanelFromApp()
+                    }
                 }
             )
         }
@@ -480,6 +517,172 @@ private fun PackSummaryCard(
                 modifier = Modifier.align(Alignment.End)
             ) {
                 Text("编辑文字 / 图片 / 文档步骤")
+            }
+        }
+    }
+}
+
+@Composable
+private fun AutoPlanAndDiagnosticsScreen(app: AutorepApplication) {
+    val context = LocalContext.current
+    val settings by app.settingsRepository.settingsFlow.collectAsState()
+    val engineState by app.sendEngine.state.collectAsState()
+    val logs by DebugLogStore.logs.collectAsState()
+    val accRunning by WeChatAccessibilityService.isRunningFlow.collectAsState()
+    val inWeChat by WeChatAccessibilityService.isWeChatForeground.collectAsState()
+    val partner by WeChatAccessibilityService.currentPartnerName.collectAsState()
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "⏱ 自动计划与发送节奏预设",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "在微信悬浮面板中可选择「立即执行 / 5秒 / 15秒 / 30秒后自动执行」；此处可一键切换步骤间的拟人停顿节奏：",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val isFast = settings.minDelayMs <= 1000L && settings.maxDelayMs <= 1800L
+                        val isHuman = settings.minDelayMs in 1200L..2000L && settings.maxDelayMs in 2500L..3600L
+                        val isCautious = settings.minDelayMs >= 2800L
+                        FilledTonalButton(
+                            onClick = {
+                                app.settingsRepository.update {
+                                    it.copy(minDelayMs = 800L, maxDelayMs = 1500L)
+                                }
+                                Toast.makeText(context, "已切换为：快速连发 (0.8~1.5s)", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (isFast) "✓ 快速" else "快速")
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                app.settingsRepository.update {
+                                    it.copy(minDelayMs = 1500L, maxDelayMs = 3200L)
+                                }
+                                Toast.makeText(context, "已切换为：拟人标准 (1.5~3.2s)", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (isHuman) "✓ 拟人" else "拟人")
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                app.settingsRepository.update {
+                                    it.copy(minDelayMs = 3000L, maxDelayMs = 5500L)
+                                }
+                                Toast.makeText(context, "已切换为：稳健防封 (3.0~5.5s)", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (isCautious) "✓ 稳健" else "稳健")
+                        }
+                    }
+
+                    val stateSummary = when (val s = engineState) {
+                        is SendEngineState.Idle -> "当前任务状态：空闲就绪"
+                        is SendEngineState.Scheduled -> "自动计划倒计时：${s.remainingSeconds}s 后发送「${s.packTitle}」"
+                        is SendEngineState.Running -> "执行中：${s.statusText}"
+                        is SendEngineState.Completed -> "上次完成：${s.summary}"
+                        is SendEngineState.Aborted -> "已中止：${s.reason}"
+                        is SendEngineState.Error -> "上次异常：${s.message}"
+                    }
+                    Text(
+                        text = stateSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    if (app.sendEngine.isRunning) {
+                        Button(
+                            onClick = { app.sendEngine.cancelCurrentRun() },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("⏹ 立即中止当前自动计划")
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "🔍 实时状态与运行诊断日志",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "无障碍连接=${if (accRunning) "正常" else "未连接"} | 微信前台=${if (inWeChat) "是" else "否"} | 识别人选=${partner ?: "无"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                val text = logs.joinToString("\n") {
+                                    "[${it.timestamp}][${it.tag}] ${it.message}"
+                                }
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("autorep_logs", text))
+                                Toast.makeText(context, "已复制 ${logs.size} 条诊断日志", Toast.LENGTH_SHORT).show()
+                            }
+                        ) {
+                            Text("复制日志")
+                        }
+                        TextButton(onClick = { DebugLogStore.clear() }) {
+                            Text("清空")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (logs.isEmpty()) {
+            item {
+                Text(
+                    text = "暂无运行日志。切到微信触发一次破冰后，每一步节点定位与发送结果都会记录在这里。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+            }
+        } else {
+            items(logs) { entry ->
+                Text(
+                    text = "[${entry.timestamp}][${entry.tag}] ${entry.message}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (entry.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onBackground,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                )
             }
         }
     }

@@ -21,6 +21,13 @@ import kotlin.random.Random
 
 sealed class SendEngineState {
     data object Idle : SendEngineState()
+
+    data class Scheduled(
+        val packTitle: String,
+        val remainingSeconds: Int,
+        val totalSeconds: Int
+    ) : SendEngineState()
+
     data class Running(
         val packTitle: String,
         val currentIndex: Int,
@@ -34,10 +41,10 @@ sealed class SendEngineState {
 }
 
 /**
- * 破冰组合包异步发送状态机：
- * - 支持将首条文本替换为 AI 个性化润色结果
- * - 每步之间插入拟人随机间隔（如 1.5s ~ 3.2s），规避机械高频风控
- * - 全程响应一键紧急停止（cancelCurrentRun）
+ * 破冰组合包异步发送状态机（支持立即发送 + 预约延时自动计划）：
+ * - 在触发前预留窗口焦点释放时间（450ms），避免悬浮面板刚收起时抢占微信窗口焦点
+ * - 支持将首条文本替换为 AI 按岗位润色结果
+ * - 每步之间插入拟人随机间隔，支持随时一键紧急停止
  */
 class IcebreakerSendEngine(
     private val settingsRepository: SecureSettingsRepository
@@ -52,35 +59,62 @@ class IcebreakerSendEngine(
     val state: StateFlow<SendEngineState> = _state.asStateFlow()
 
     val isRunning: Boolean
-        get() = _state.value is SendEngineState.Running
+        get() = _state.value is SendEngineState.Running || _state.value is SendEngineState.Scheduled
 
     fun startPackSend(
         packWithSteps: PackWithSteps,
         candidate: CandidateContext,
-        polishedFirstTextOverride: String?
+        polishedFirstTextOverride: String?,
+        scheduleDelaySeconds: Int = 0
     ) {
         if (isRunning) return
 
         val service = WeChatAccessibilityService.instance
         if (service == null) {
-            _state.value = SendEngineState.Error("请先在系统设置中开启「破冰助手」无障碍服务")
+            val msg = "请先在系统设置中开启「破冰助手」无障碍服务"
+            DebugLogStore.log("发送引擎", msg, isError = true)
+            _state.value = SendEngineState.Error(msg)
             return
         }
 
         val steps = packWithSteps.sortedSteps
         if (steps.isEmpty()) {
-            _state.value = SendEngineState.Error("当前破冰包还没有添加任何步骤")
+            val msg = "当前破冰包还没有添加任何步骤"
+            DebugLogStore.log("发送引擎", msg, isError = true)
+            _state.value = SendEngineState.Error(msg)
             return
         }
 
         cancelRequested = false
         val settings = settingsRepository.current
-        // 在发第一条前先锁定当前微信聊天窗口的人选昵称，供后续图片/文件分享精准匹配
-        val lockedPartnerName = service.refreshCurrentPartnerSnapshot()
         val firstTextStepId = steps.firstOrNull { it.stepType == StepType.TEXT }?.id
 
         activeJob = scope.launch {
             try {
+                // 若设置了自动计划倒计时，先执行倒计时等待
+                if (scheduleDelaySeconds > 0) {
+                    DebugLogStore.log("自动计划", "已创建计划：「${packWithSteps.pack.title}」将在 ${scheduleDelaySeconds}s 后自动执行")
+                    for (sec in scheduleDelaySeconds downTo 1) {
+                        ensureNotCancelled()
+                        _state.value = SendEngineState.Scheduled(
+                            packTitle = packWithSteps.pack.title,
+                            remainingSeconds = sec,
+                            totalSeconds = scheduleDelaySeconds
+                        )
+                        delayWithCancelCheck(1000L)
+                    }
+                } else {
+                    // 等待悬浮面板收起并让微信重新获得焦点
+                    delayWithCancelCheck(450L)
+                }
+
+                ensureNotCancelled()
+                val lockedPartnerName = service.refreshCurrentPartnerSnapshot()
+                DebugLogStore.log(
+                    "发送引擎",
+                    "开始执行「${packWithSteps.pack.title}」（共 ${steps.size} 步，锁定对象=[$lockedPartnerName]）"
+                )
+
                 steps.forEachIndexed { index, step ->
                     ensureNotCancelled()
 
@@ -94,7 +128,7 @@ class IcebreakerSendEngine(
                         packTitle = packWithSteps.pack.title,
                         currentIndex = index + 1,
                         totalSteps = steps.size,
-                        statusText = "正在执行 [${index + 1}/${steps.size}]：$stepLabel"
+                        statusText = "[${index + 1}/${steps.size}] $stepLabel"
                     )
 
                     executeSingleStep(
@@ -110,7 +144,6 @@ class IcebreakerSendEngine(
 
                     ensureNotCancelled()
 
-                    // 若还有下一步，执行拟人随机停顿（带实时中断检测）
                     if (index < steps.lastIndex) {
                         val waitMs = Random.nextLong(
                             from = settings.minDelayMs,
@@ -120,18 +153,23 @@ class IcebreakerSendEngine(
                             packTitle = packWithSteps.pack.title,
                             currentIndex = index + 1,
                             totalSteps = steps.size,
-                            statusText = "拟人停顿 ${String.format("%.1f", waitMs / 1000f)}s，准备下一条…"
+                            statusText = "拟人停顿 ${String.format("%.1f", waitMs / 1000f)}s…"
                         )
                         delayWithCancelCheck(waitMs)
                     }
                 }
 
                 val modeHint = if (settings.autoClickSend) "已全部发出" else "已完成辅助填充，请手动确认发送"
-                _state.value = SendEngineState.Completed("「${packWithSteps.pack.title}」$modeHint")
+                val summary = "「${packWithSteps.pack.title}」$modeHint"
+                DebugLogStore.log("发送引擎", summary)
+                _state.value = SendEngineState.Completed(summary)
             } catch (_: CancellationException) {
-                _state.value = SendEngineState.Aborted("已手动停止破冰包发送")
+                DebugLogStore.log("发送引擎", "用户手动中止了执行")
+                _state.value = SendEngineState.Aborted("已手动停止破冰执行")
             } catch (e: Throwable) {
-                _state.value = SendEngineState.Error(e.message ?: "发送中断，请检查微信聊天界面")
+                val errMsg = e.message ?: "发送中断，请检查微信聊天界面"
+                DebugLogStore.log("发送引擎", errMsg, isError = true)
+                _state.value = SendEngineState.Error(errMsg)
             }
         }
     }
@@ -145,16 +183,19 @@ class IcebreakerSendEngine(
         if (isRunning) return
         val service = WeChatAccessibilityService.instance
         if (service == null) {
-            _state.value = SendEngineState.Error("请先开启「破冰助手」无障碍服务")
+            val msg = "请先开启「破冰助手」无障碍服务"
+            DebugLogStore.log("发送引擎", msg, isError = true)
+            _state.value = SendEngineState.Error(msg)
             return
         }
 
         cancelRequested = false
         val settings = settingsRepository.current
-        val lockedPartnerName = service.refreshCurrentPartnerSnapshot()
 
         activeJob = scope.launch {
             try {
+                delayWithCancelCheck(420L)
+                val lockedPartnerName = service.refreshCurrentPartnerSnapshot()
                 _state.value = SendEngineState.Running(
                     packTitle = packWithSteps.pack.title,
                     currentIndex = 1,
@@ -171,11 +212,15 @@ class IcebreakerSendEngine(
                     lockedPartnerName = lockedPartnerName,
                     autoClickSend = settings.autoClickSend
                 )
-                _state.value = SendEngineState.Completed("单条${step.stepType.label}发送完成")
+                val okMsg = "单条${step.stepType.label}发送完成"
+                DebugLogStore.log("发送引擎", okMsg)
+                _state.value = SendEngineState.Completed(okMsg)
             } catch (_: CancellationException) {
                 _state.value = SendEngineState.Aborted("已停止发送")
             } catch (e: Throwable) {
-                _state.value = SendEngineState.Error(e.message ?: "单条发送失败")
+                val errMsg = e.message ?: "单条发送失败"
+                DebugLogStore.log("发送引擎", errMsg, isError = true)
+                _state.value = SendEngineState.Error(errMsg)
             }
         }
     }
@@ -184,14 +229,8 @@ class IcebreakerSendEngine(
         cancelRequested = true
         activeJob?.cancel()
         activeJob = null
-        if (_state.value is SendEngineState.Running) {
+        if (_state.value is SendEngineState.Running || _state.value is SendEngineState.Scheduled) {
             _state.value = SendEngineState.Aborted("已手动紧急停止")
-        }
-    }
-
-    fun resetBannerIfIdle() {
-        if (!isRunning) {
-            _state.value = SendEngineState.Idle
         }
     }
 

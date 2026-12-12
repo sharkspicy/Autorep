@@ -20,6 +20,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
@@ -52,9 +53,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.autorep.app.ai.AiPolisherClient
+import com.autorep.app.ai.CandidateContext
 import com.autorep.app.data.AssetStorageManager
 import com.autorep.app.data.PackStepEntity
 import com.autorep.app.data.PackWithSteps
+import com.autorep.app.data.SecureSettingsRepository
 import com.autorep.app.data.StepType
 import kotlinx.coroutines.launch
 
@@ -62,6 +66,8 @@ import kotlinx.coroutines.launch
 fun PackEditorDialog(
     initialPack: PackWithSteps?,
     assetStorage: AssetStorageManager,
+    aiPolisherClient: AiPolisherClient,
+    settingsRepository: SecureSettingsRepository,
     onDismiss: () -> Unit,
     onSave: (packId: Long?, title: String, defaultRole: String, steps: List<PackStepEntity>) -> Unit
 ) {
@@ -70,6 +76,8 @@ fun PackEditorDialog(
 
     var title by remember { mutableStateOf(initialPack?.pack?.title.orEmpty()) }
     var defaultRole by remember { mutableStateOf(initialPack?.pack?.defaultRole.orEmpty()) }
+    var roleHighlights by remember { mutableStateOf("") }
+    var polishingStepIndex by remember { mutableStateOf<Int?>(null) }
     val steps = remember {
         mutableStateListOf<PackStepEntity>().apply {
             if (initialPack != null) {
@@ -205,7 +213,15 @@ fun PackEditorDialog(
                     OutlinedTextField(
                         value = defaultRole,
                         onValueChange = { defaultRole = it },
-                        label = { Text("对应默认岗位名（自动替换 {岗位} 变量）") },
+                        label = { Text("对应默认岗位名（自动替换 {岗位} 变量，供 AI 润色参考）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedTextField(
+                        value = roleHighlights,
+                        onValueChange = { roleHighlights = it },
+                        label = { Text("岗位卖点 / JD 关键词（选填，供 AI 生成招呼语使用）") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -222,6 +238,30 @@ fun PackEditorDialog(
                             index = index,
                             total = steps.size,
                             step = step,
+                            isAiPolishing = polishingStepIndex == index,
+                            onAiPolishStep = {
+                                if (polishingStepIndex != null) return@StepEditorCard
+                                polishingStepIndex = index
+                                scope.launch {
+                                    val res = aiPolisherClient.polishFirstMessage(
+                                        baseTemplateRendered = step.textContent,
+                                        candidate = CandidateContext(
+                                            greetingName = "{称呼}",
+                                            targetRole = defaultRole.ifBlank { title },
+                                            highlight = roleHighlights
+                                        ),
+                                        packDefaultRole = defaultRole,
+                                        settings = settingsRepository.current
+                                    )
+                                    polishingStepIndex = null
+                                    res.onSuccess { generated ->
+                                        steps[index] = step.copy(textContent = generated)
+                                        Toast.makeText(context, "✨ 已根据岗位生成/润色招呼语", Toast.LENGTH_SHORT).show()
+                                    }.onFailure { err ->
+                                        Toast.makeText(context, err.message ?: "AI 润色失败", Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                            },
                             onTextChange = { updatedText ->
                                 steps[index] = step.copy(textContent = updatedText)
                             },
@@ -300,6 +340,8 @@ private fun StepEditorCard(
     index: Int,
     total: Int,
     step: PackStepEntity,
+    isAiPolishing: Boolean,
+    onAiPolishStep: () -> Unit,
     onTextChange: (String) -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
@@ -359,6 +401,14 @@ private fun StepEditorCard(
                             .padding(top = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        AssistChip(
+                            onClick = onAiPolishStep,
+                            enabled = !isAiPolishing,
+                            leadingIcon = {
+                                Icon(Icons.Default.AutoAwesome, contentDescription = null)
+                            },
+                            label = { Text(if (isAiPolishing) "AI 生成中…" else "AI 按岗位润色") }
+                        )
                         listOf("{称呼}", "{岗位}", "{亮点}", "{公司}", "{HR}").forEach { token ->
                             AssistChip(
                                 onClick = { onTextChange(step.textContent + token) },

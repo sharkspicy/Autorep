@@ -8,6 +8,7 @@ import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.autorep.app.AutorepApplication
+import com.autorep.app.engine.DebugLogStore
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -15,9 +16,9 @@ import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * 微信无障碍核心服务：
- * 1. 感知前台应用是否为微信（驱动贴边悬浮球自动显隐）
+ * 1. 通过 windows + rootInActiveWindow 双通道获取微信窗口树（解决 vivo OriginOS 多窗口/悬浮窗抢焦点问题）
  * 2. 实时识别当前微信聊天窗口的人选昵称
- * 3. 在用户主动点击悬浮面板后，执行文本填入/点击发送与文件分享确认闭环
+ * 3. 在用户主动触发破冰包或自动计划后，执行文本填入/点击发送与文件分享确认闭环
  */
 class WeChatAccessibilityService : AccessibilityService() {
 
@@ -25,19 +26,19 @@ class WeChatAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         _isRunningFlow.value = true
+        DebugLogStore.log("无障碍", "微信快捷发送服务已连接就绪")
         (applicationContext as? AutorepApplication)?.overlayController?.syncVisibility()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val pkg = event?.packageName?.toString() ?: return
-        // 忽略本应用自身悬浮窗事件，防止把微信前台状态误判为切走
         if (pkg == packageName) return
-        // 忽略输入法软键盘弹出事件
         if (isInputMethodPackage(pkg)) return
 
-        val inWeChat = pkg == WeChatNodeFinder.WECHAT_PACKAGE
+        val inWeChat = pkg == WeChatNodeFinder.WECHAT_PACKAGE || getWeChatRootWindow() != null
         if (_isWeChatForeground.value != inWeChat) {
             _isWeChatForeground.value = inWeChat
+            DebugLogStore.log("前台感知", if (inWeChat) "检测到微信进入前台" else "微信已切出后台 (当前:$pkg)")
             if (!inWeChat) {
                 _currentPartnerName.value = null
             }
@@ -50,7 +51,7 @@ class WeChatAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        // 系统中断回调
+        DebugLogStore.log("无障碍", "无障碍服务被系统中断", isError = true)
     }
 
     override fun onDestroy() {
@@ -60,19 +61,37 @@ class WeChatAccessibilityService : AccessibilityService() {
         _isRunningFlow.value = false
         _isWeChatForeground.value = false
         _currentPartnerName.value = null
+        DebugLogStore.log("无障碍", "无障碍服务已断开")
         (applicationContext as? AutorepApplication)?.overlayController?.syncVisibility()
         super.onDestroy()
     }
 
-    fun refreshCurrentPartnerSnapshot(): String? {
-        val root = rootInActiveWindow ?: return _currentPartnerName.value
-        if (root.packageName?.toString() != WeChatNodeFinder.WECHAT_PACKAGE) {
-            return _currentPartnerName.value
+    /**
+     * 优先取 activeWindow；若因悬浮窗刚收起或 vivo 侧边栏导致 activeWindow 不是微信，
+     * 则从交互式 windows 列表中直接检索 com.tencent.mm 的根窗口。
+     */
+    private fun getWeChatRootWindow(): AccessibilityNodeInfo? {
+        val active = rootInActiveWindow
+        if (active != null && active.packageName?.toString() == WeChatNodeFinder.WECHAT_PACKAGE) {
+            return active
         }
+        val windowList = runCatching { windows }.getOrNull().orEmpty()
+        for (win in windowList) {
+            val root = runCatching { win.root }.getOrNull()
+            if (root != null && root.packageName?.toString() == WeChatNodeFinder.WECHAT_PACKAGE) {
+                return root
+            }
+        }
+        return null
+    }
+
+    fun refreshCurrentPartnerSnapshot(): String? {
+        val root = getWeChatRootWindow() ?: return _currentPartnerName.value
         val screenHeight = resources.displayMetrics.heightPixels
         val detected = WeChatNodeFinder.detectChatPartnerName(root, screenHeight)
-        if (!detected.isNullOrBlank()) {
+        if (!detected.isNullOrBlank() && detected != _currentPartnerName.value) {
             _currentPartnerName.value = detected
+            DebugLogStore.log("人选识别", "锁定当前微信聊天对象：$detected")
         }
         return _currentPartnerName.value
     }
@@ -86,24 +105,31 @@ class WeChatAccessibilityService : AccessibilityService() {
         isCancelled: () -> Boolean
     ): Result<Unit> = runCatching {
         if (isCancelled()) return@runCatching
-        val screenHeight = resources.displayMetrics.heightPixels
+        val dm = resources.displayMetrics
+        val screenWidth = dm.widthPixels
+        val screenHeight = dm.heightPixels
 
         var root = waitForWeChatRoot(isCancelled)
             ?: throw IllegalStateException("未检测到微信窗口，请先切回候选人微信聊天页")
 
         // 若当前处于语音“按住说话”模式，自动点击左下角切换回键盘输入
         WeChatNodeFinder.findSwitchToKeyboardButton(root, screenHeight)?.let { switchBtn ->
+            DebugLogStore.log("文本发送", "检测到语音模式，自动切换回文字键盘")
             switchBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            delay(380)
-            root = rootInActiveWindow ?: root
+            delay(420)
+            root = getWeChatRootWindow() ?: root
         }
 
-        val editNode = pollNode(timeoutMs = 2500L, isCancelled = isCancelled) { r ->
+        val editNode = pollNode(timeoutMs = 3000L, isCancelled = isCancelled) { r ->
             WeChatNodeFinder.findChatEditText(r, screenHeight)
         } ?: throw IllegalStateException("未找到微信聊天输入框，请确认已打开与人选的聊天窗口")
 
-        val filled = WeChatNodeFinder.setEditTextContent(editNode, text) ||
-            pasteViaClipboardFallback(editNode, text)
+        var filled = WeChatNodeFinder.setEditTextContent(editNode, text)
+        DebugLogStore.log("文本发送", "ACTION_SET_TEXT 结果=$filled，字符数=${text.length}")
+        if (!filled) {
+            filled = pasteViaClipboardFallback(editNode, text)
+            DebugLogStore.log("文本发送", "剪贴板粘贴兜底结果=$filled")
+        }
 
         if (!filled) {
             throw IllegalStateException("写入破冰话术失败，请检查无障碍权限状态")
@@ -111,12 +137,33 @@ class WeChatAccessibilityService : AccessibilityService() {
 
         if (!autoClickSend || isCancelled()) return@runCatching
 
-        delay(420)
-        val sendBtn = pollNode(timeoutMs = 2200L, isCancelled = isCancelled) { r ->
-            WeChatNodeFinder.findSendButton(r)
-        } ?: throw IllegalStateException("话术已填入输入框，但未找到“发送”按钮，请手动点击发送")
+        delay(450)
+        var sendBtn = pollNode(timeoutMs = 1800L, isCancelled = isCancelled) { r ->
+            WeChatNodeFinder.findChatSendButton(r, screenWidth, screenHeight)
+        }
+        // 部分微信版本 ACTION_SET_TEXT 不触发发送按钮显现，尝试用剪贴板粘贴再唤醒一次
+        if (sendBtn == null && !isCancelled()) {
+            DebugLogStore.log("文本发送", "未检测到发送按钮，尝试剪贴板粘贴二次触发")
+            val freshEdit = getWeChatRootWindow()?.let { WeChatNodeFinder.findChatEditText(it, screenHeight) }
+            if (freshEdit != null) {
+                WeChatNodeFinder.setEditTextContent(freshEdit, "")
+                delay(120)
+                pasteViaClipboardFallback(freshEdit, text)
+                delay(400)
+                sendBtn = pollNode(timeoutMs = 1800L, isCancelled = isCancelled) { r ->
+                    WeChatNodeFinder.findChatSendButton(r, screenWidth, screenHeight)
+                }
+            }
+        }
 
-        sendBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        val finalSendBtn = sendBtn
+            ?: throw IllegalStateException("话术已填入输入框，但未找到右下角“发送”按钮，请手动点击发送")
+
+        val clicked = finalSendBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        DebugLogStore.log("文本发送", "点击发送按钮结果=$clicked", isError = !clicked)
+        if (!clicked) {
+            throw IllegalStateException("找到发送按钮但点击被系统拦截，请手动点发送")
+        }
     }
 
     /**
@@ -135,6 +182,7 @@ class WeChatAccessibilityService : AccessibilityService() {
         val screenHeight = resources.displayMetrics.heightPixels
         val partner = targetPartnerName?.trim().orEmpty()
 
+        DebugLogStore.log("附件分享", "拉起微信 ShareImgUI，目标人选=[$partner]")
         ShareIntentSender.launchWeChatShare(
             context = this,
             localFilePath = localFilePath,
@@ -142,13 +190,13 @@ class WeChatAccessibilityService : AccessibilityService() {
             isImage = isImage
         ).getOrThrow()
 
-        // 若处于“安全确认模式”或未能提前读取到聊天对象名称，停在微信选择页交由 HR 手点确认，杜绝误发
         if (!autoClickSend || partner.isEmpty()) {
+            DebugLogStore.log("附件分享", "等待人工选择确认（autoClickSend=$autoClickSend, partner=$partner）")
             return@runCatching
         }
 
         // 1. 等待微信“最近聊天 / 选择一个聊天”列表出现并精准点击目标人选
-        val contactRow = pollNode(timeoutMs = 5500L, isCancelled = isCancelled) { r ->
+        val contactRow = pollNode(timeoutMs = 6000L, isCancelled = isCancelled) { r ->
             if (WeChatNodeFinder.isInShareContactPicker(r)) {
                 WeChatNodeFinder.findContactRowInPicker(r, partner, screenHeight)
             } else {
@@ -158,12 +206,13 @@ class WeChatAccessibilityService : AccessibilityService() {
 
         if (isCancelled()) return@runCatching
         contactRow.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        DebugLogStore.log("附件分享", "已点选聊天对象「$partner」")
 
         // 2. 等待分享确认弹窗（“取消” + “发送”）并点击“发送”
-        delay(420)
-        val confirmSendBtn = pollNode(timeoutMs = 3500L, isCancelled = isCancelled) { r ->
+        delay(450)
+        val confirmSendBtn = pollNode(timeoutMs = 3800L, isCancelled = isCancelled) { r ->
             if (WeChatNodeFinder.isShareConfirmDialogVisible(r)) {
-                WeChatNodeFinder.findSendButton(r)
+                WeChatNodeFinder.findDialogSendButton(r)
             } else {
                 null
             }
@@ -171,10 +220,11 @@ class WeChatAccessibilityService : AccessibilityService() {
 
         if (isCancelled()) return@runCatching
         confirmSendBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        DebugLogStore.log("附件分享", "已点击分享弹窗发送按钮")
 
         // 3. 部分微信版本分享后会弹出“已发送 / 留在微信”，自动点击“留在微信”回到聊天窗口
         delay(550)
-        val stayBtn = pollNode(timeoutMs = 1400L, isCancelled = isCancelled) { r ->
+        val stayBtn = pollNode(timeoutMs = 1500L, isCancelled = isCancelled) { r ->
             WeChatNodeFinder.findStayInWeChatButton(r)
         }
         stayBtn?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
@@ -183,21 +233,24 @@ class WeChatAccessibilityService : AccessibilityService() {
     private suspend fun waitForWeChatRoot(
         isCancelled: () -> Boolean
     ): AccessibilityNodeInfo? {
-        return pollNode(timeoutMs = 2000L, isCancelled = isCancelled) { root ->
-            root.takeIf { it.packageName?.toString() == WeChatNodeFinder.WECHAT_PACKAGE }
+        val deadline = System.currentTimeMillis() + 2500L
+        while (System.currentTimeMillis() < deadline && !isCancelled()) {
+            getWeChatRootWindow()?.let { return it }
+            delay(150L)
         }
+        return null
     }
 
     private suspend fun <T> pollNode(
         timeoutMs: Long,
-        intervalMs: Long = 220L,
+        intervalMs: Long = 200L,
         isCancelled: () -> Boolean,
         finder: (AccessibilityNodeInfo) -> T?
     ): T? {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline && !isCancelled()) {
-            val root = rootInActiveWindow
-            if (root != null && root.packageName?.toString() == WeChatNodeFinder.WECHAT_PACKAGE) {
+            val root = getWeChatRootWindow()
+            if (root != null) {
                 val found = finder(root)
                 if (found != null) return found
             }
@@ -210,6 +263,7 @@ class WeChatAccessibilityService : AccessibilityService() {
         return runCatching {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("autorep_msg", text))
+            editNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             editNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
         }.getOrDefault(false)
@@ -223,7 +277,8 @@ class WeChatAccessibilityService : AccessibilityService() {
             lower.contains("sogou") ||
             lower.contains("iflytek") ||
             lower.contains("baidu.input") ||
-            lower.contains("wetype")
+            lower.contains("wetype") ||
+            lower.contains("vivo.ai")
     }
 
     companion object {
@@ -242,12 +297,19 @@ class WeChatAccessibilityService : AccessibilityService() {
 
         fun isAccessibilitySettingsEnabled(context: Context): Boolean {
             if (instance != null) return true
-            val expected = "${context.packageName}/${WeChatAccessibilityService::class.java.canonicalName}"
+            val pkg = context.packageName
+            val clsFull = WeChatAccessibilityService::class.java.canonicalName ?: return false
+            val clsShort = clsFull.removePrefix(pkg)
+            val expectedFull = "$pkg/$clsFull"
+            val expectedShort = "$pkg/$clsShort"
             val enabledServices = Settings.Secure.getString(
                 context.contentResolver,
                 Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
             ).orEmpty()
-            return enabledServices.split(':').any { it.equals(expected, ignoreCase = true) }
+            return enabledServices.split(':').any {
+                it.equals(expectedFull, ignoreCase = true) ||
+                    it.equals(expectedShort, ignoreCase = true)
+            }
         }
     }
 }
