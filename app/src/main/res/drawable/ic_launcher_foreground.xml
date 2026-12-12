@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 聊天气泡 + 闪电破冰图标 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,32C30,27.58 33.58,24 38,24H70C74.42,24 78,27.58 78,32V60C78,64.42 74.42,68 70,68H46L34,78V68H38C33.58,68 30,64.42 30,60V32Z" />
+    <path
+        android:fillColor="#07C160"
+        android:pathData="M56,33L45,48H53L51,61L63,45H55L56,33Z" />
+</vector>

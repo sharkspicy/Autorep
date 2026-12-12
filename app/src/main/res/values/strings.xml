@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">破冰助手 Autorep</string>
+    <string name="accessibility_service_label">破冰助手 · 微信快捷发送服务</string>
+    <string name="accessibility_service_description">用于在您主动点击微信侧边破冰悬浮球后，辅助向当前人选聊天框按序发送公司介绍文字、图片与文件。本服务仅响应您的手动触发，绝不后台静默群发或上传任何聊天隐私。</string>
+</resources>
