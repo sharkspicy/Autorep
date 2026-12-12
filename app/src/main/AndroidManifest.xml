@@ -39,7 +39,7 @@
         <!-- 微信无障碍驱动服务 -->
         <service
             android:name=".accessibility.WeChatAccessibilityService"
-            android:exported="false"
+            android:exported="true"
             android:label="@string/accessibility_service_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>

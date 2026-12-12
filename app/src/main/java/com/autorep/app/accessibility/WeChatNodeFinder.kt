@@ -85,25 +85,63 @@ object WeChatNodeFinder {
      */
     fun findChatEditText(root: AccessibilityNodeInfo, screenHeight: Int): AccessibilityNodeInfo? {
         val rect = Rect()
-        var bestMatch: AccessibilityNodeInfo? = null
-        var bestTop = -1
+        var bestVisibleMatch: AccessibilityNodeInfo? = null
+        var bestVisibleTop = -1
+        var fallbackMatch: AccessibilityNodeInfo? = null
+        var fallbackTop = -1
 
         traverse(root) { node ->
             val cls = node.className?.toString().orEmpty()
             val isEdit = node.isEditable ||
                 cls == "android.widget.EditText" ||
                 cls.contains("EditText", ignoreCase = true)
-            if (isEdit && node.isVisibleToUser) {
+            if (isEdit) {
                 node.getBoundsInScreen(rect)
-                if (rect.bottom > screenHeight * 0.35 && rect.width() > 80) {
-                    if (rect.top > bestTop) {
-                        bestTop = rect.top
-                        bestMatch = node
+                if (rect.bottom > screenHeight * 0.35 && rect.width() > 80 && rect.height() > 10) {
+                    if (node.isVisibleToUser) {
+                        if (rect.top > bestVisibleTop) {
+                            bestVisibleTop = rect.top
+                            bestVisibleMatch = node
+                        }
+                    } else if (rect.top > fallbackTop) {
+                        fallbackTop = rect.top
+                        fallbackMatch = node
                     }
                 }
             }
         }
-        return bestMatch
+        return bestVisibleMatch ?: fallbackMatch
+    }
+
+    /**
+     * 生成微信当前窗口树诊断摘要（用于排查特定机型或新版微信控件结构）。
+     */
+    fun buildTreeDiagnosticSummary(root: AccessibilityNodeInfo?, maxNodes: Int = 28): String {
+        if (root == null) return "root=null"
+        val sb = StringBuilder()
+        var total = 0
+        var captured = 0
+        val rect = Rect()
+        traverse(root) { node ->
+            total++
+            if (captured < maxNodes) {
+                val cls = node.className?.toString()?.substringAfterLast('.') ?: "?"
+                val txt = node.text?.toString()?.replace("\n", " ")?.take(16).orEmpty()
+                val desc = node.contentDescription?.toString()?.replace("\n", " ")?.take(16).orEmpty()
+                val interesting = node.isEditable ||
+                    node.isClickable ||
+                    cls.contains("Edit", true) ||
+                    cls.contains("Button", true) ||
+                    txt.isNotEmpty() ||
+                    desc.isNotEmpty()
+                if (interesting) {
+                    node.getBoundsInScreen(rect)
+                    sb.append("[$cls|ed=${node.isEditable}|vis=${node.isVisibleToUser}|clk=${node.isClickable}|t='$txt'|d='$desc'|${rect.left},${rect.top}-${rect.right},${rect.bottom}] ")
+                    captured++
+                }
+            }
+        }
+        return "pkg=${root.packageName}, totalNodes=$total, sample($captured): $sb"
     }
 
     /**

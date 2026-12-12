@@ -66,32 +66,43 @@ class WeChatAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    /**
-     * 优先取 activeWindow；若因悬浮窗刚收起或 vivo 侧边栏导致 activeWindow 不是微信，
-     * 则从交互式 windows 列表中直接检索 com.tencent.mm 的根窗口。
-     */
-    private fun getWeChatRootWindow(): AccessibilityNodeInfo? {
+    private fun getAllWeChatRoots(): List<AccessibilityNodeInfo> {
+        val result = mutableListOf<AccessibilityNodeInfo>()
         val active = rootInActiveWindow
         if (active != null && active.packageName?.toString() == WeChatNodeFinder.WECHAT_PACKAGE) {
-            return active
+            result.add(active)
         }
         val windowList = runCatching { windows }.getOrNull().orEmpty()
-        for (win in windowList) {
-            val root = runCatching { win.root }.getOrNull()
-            if (root != null && root.packageName?.toString() == WeChatNodeFinder.WECHAT_PACKAGE) {
-                return root
+        windowList
+            .sortedByDescending { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION }
+            .forEach { win ->
+                val root = runCatching { win.root }.getOrNull()
+                if (root != null &&
+                    root.packageName?.toString() == WeChatNodeFinder.WECHAT_PACKAGE &&
+                    result.none { it == root }
+                ) {
+                    result.add(root)
+                }
             }
-        }
-        return null
+        return result
+    }
+
+    private fun getWeChatRootWindow(): AccessibilityNodeInfo? {
+        val roots = getAllWeChatRoots()
+        return roots.maxByOrNull { it.childCount } ?: roots.firstOrNull()
     }
 
     fun refreshCurrentPartnerSnapshot(): String? {
-        val root = getWeChatRootWindow() ?: return _currentPartnerName.value
         val screenHeight = resources.displayMetrics.heightPixels
-        val detected = WeChatNodeFinder.detectChatPartnerName(root, screenHeight)
-        if (!detected.isNullOrBlank() && detected != _currentPartnerName.value) {
-            _currentPartnerName.value = detected
-            DebugLogStore.log("人选识别", "锁定当前微信聊天对象：$detected")
+        for (root in getAllWeChatRoots()) {
+            val detected = WeChatNodeFinder.detectChatPartnerName(root, screenHeight)
+            if (!detected.isNullOrBlank()) {
+                if (detected != _currentPartnerName.value) {
+                    _currentPartnerName.value = detected
+                    DebugLogStore.log("人选识别", "锁定当前微信聊天对象：$detected")
+                }
+                return detected
+            }
         }
         return _currentPartnerName.value
     }
@@ -122,7 +133,25 @@ class WeChatAccessibilityService : AccessibilityService() {
 
         val editNode = pollNode(timeoutMs = 3000L, isCancelled = isCancelled) { r ->
             WeChatNodeFinder.findChatEditText(r, screenHeight)
-        } ?: throw IllegalStateException("未找到微信聊天输入框，请确认已打开与人选的聊天窗口")
+        } ?: run {
+            val activePkg = rootInActiveWindow?.packageName?.toString()
+            val allRoots = getAllWeChatRoots()
+            val winDump = runCatching { windows }.getOrNull().orEmpty().joinToString(" | ") { w ->
+                val r = runCatching { w.root }.getOrNull()
+                "type=${w.type},pkg=${r?.packageName},ch=${r?.childCount}"
+            }
+            DebugLogStore.log(
+                "节点诊断",
+                "activePkg=$activePkg, wechatRoots=${allRoots.size}, windows=[$winDump]",
+                isError = true
+            )
+            DebugLogStore.log(
+                "节点树",
+                WeChatNodeFinder.buildTreeDiagnosticSummary(allRoots.maxByOrNull { it.childCount }),
+                isError = true
+            )
+            throw IllegalStateException("未找到微信聊天输入框，已记录窗口诊断日志，请到「计划与诊断」查看")
+        }
 
         var filled = WeChatNodeFinder.setEditTextContent(editNode, text)
         DebugLogStore.log("文本发送", "ACTION_SET_TEXT 结果=$filled，字符数=${text.length}")
@@ -156,8 +185,14 @@ class WeChatAccessibilityService : AccessibilityService() {
             }
         }
 
-        val finalSendBtn = sendBtn
-            ?: throw IllegalStateException("话术已填入输入框，但未找到右下角“发送”按钮，请手动点击发送")
+        val finalSendBtn = sendBtn ?: run {
+            DebugLogStore.log(
+                "发送按钮诊断",
+                WeChatNodeFinder.buildTreeDiagnosticSummary(getWeChatRootWindow()),
+                isError = true
+            )
+            throw IllegalStateException("话术已填入输入框，但未找到右下角“发送”按钮，请手动点击发送")
+        }
 
         val clicked = finalSendBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         DebugLogStore.log("文本发送", "点击发送按钮结果=$clicked", isError = !clicked)
@@ -249,8 +284,8 @@ class WeChatAccessibilityService : AccessibilityService() {
     ): T? {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline && !isCancelled()) {
-            val root = getWeChatRootWindow()
-            if (root != null) {
+            val roots = getAllWeChatRoots()
+            for (root in roots) {
                 val found = finder(root)
                 if (found != null) return found
             }
